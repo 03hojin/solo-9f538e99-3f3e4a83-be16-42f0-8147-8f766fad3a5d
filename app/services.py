@@ -246,6 +246,15 @@ def report_event(conn, payload: dict[str, Any]) -> dict:
             "数据库外键拒收：找不到对应的发布单，事件未入库",
             {"pg_error": str(exc).strip()},
         ) from exc
+    except psycopg2.errors.ObjectNotInPrerequisiteState as exc:
+        # SQLSTATE 55000：release_events_seal_guard() 判断该单已封单
+        conn.rollback()
+        raise ApiError(
+            409,
+            "order_sealed",
+            "发布单已封单，数据库拒绝接收该单的新事件",
+            {"pg_error": str(exc).strip()},
+        ) from exc
     except psycopg2.Error as exc:
         conn.rollback()
         raise ApiError(500, "db_error", "事件上报失败", {"pg_error": str(exc).strip()}) from exc
@@ -264,8 +273,11 @@ def get_duty_state(conn) -> dict[str, Any]:
             """
             SELECT o.id, o.order_code, o.title, o.created_at,
                    (SELECT count(*) FROM release_events e
-                      WHERE e.release_order_id = o.id) AS event_count
+                      WHERE e.release_order_id = o.id) AS event_count,
+                   s.release_order_id IS NOT NULL AS sealed,
+                   s.sealed_at, s.sealed_by, s.event_count AS sealed_event_count
             FROM release_orders o
+            LEFT JOIN release_order_seals s ON s.release_order_id = o.id
             ORDER BY o.id
             """
         )
@@ -340,6 +352,21 @@ def get_duty_state(conn) -> dict[str, Any]:
         )
         logs = [dict(r) for r in cur.fetchall()]
 
+        # 封单列表 + 被选中发布单的交班清单（首屏渲染）
+        cur.execute(
+            """
+            SELECT s.release_order_id, s.order_code, s.sealed_at, s.sealed_by,
+                   s.event_count, s.note,
+                   (SELECT count(*) FROM release_order_seal_events x
+                     WHERE x.release_order_id = s.release_order_id) AS snapshot_count,
+                   (SELECT count(*) FROM release_events r
+                     WHERE r.release_order_id = s.release_order_id) AS current_event_count
+            FROM release_order_seals s
+            ORDER BY s.sealed_at DESC, s.release_order_id DESC
+            """
+        )
+        seals = [dict(r) for r in cur.fetchall()]
+
     return jsonable(
         {
             "fk": fk,
@@ -349,6 +376,7 @@ def get_duty_state(conn) -> dict[str, Any]:
             "quarantine_events": quarantined,
             "batches": batches,
             "logs": logs,
+            "seals": seals,
         }
     )
 
@@ -377,6 +405,13 @@ def _write_log(cur, batch_id, event_id, action, outcome, detail, operator):
         VALUES (%s, %s, %s, %s, %s, %s)
         """,
         (batch_id, event_id, action, outcome, detail[:2000] if detail else None, operator),
+    )
+
+
+def _is_sealed_violation(exc: BaseException) -> bool:
+    """区分“封单闸门拒收”（55000）与其他数据库错误。"""
+    return isinstance(exc, psycopg2.errors.ObjectNotInPrerequisiteState) or (
+        getattr(exc, "pgcode", None) == "55000"
     )
 
 
@@ -549,7 +584,8 @@ def _return_one(conn, qid: int, operator: str) -> dict:
                 return {"id": qid, "outcome": "absent", "detail": f"隔离表中没有事件 {qid}"}
 
             # 退回原表时外键同样生效：若发布单仍缺失，INSERT 被拒，本事件留在隔离表。
-            # payload 从 jsonb 读回是 dict，必须用 Json 适配器再写回。
+            # 若该发布单已封单，封单闸门触发器同样会拒绝（SQLSTATE 55000），
+            # 事件留在隔离表，不会悄悄改变交班清单对应的收件状态。
             payload = q["payload"]
             if not isinstance(payload, Json):
                 payload = Json(payload)
@@ -583,6 +619,7 @@ def _return_one(conn, qid: int, operator: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         pg_detail = str(exc).strip()
+        sealed = _is_sealed_violation(exc)
         try:
             with dict_cursor(conn) as cur:
                 _write_log(
@@ -592,6 +629,15 @@ def _return_one(conn, qid: int, operator: str) -> dict:
             conn.commit()
         except Exception:  # noqa: BLE001
             conn.rollback()
+        if sealed:
+            return {
+                "id": qid,
+                "outcome": "return_blocked_sealed",
+                "detail": (
+                    f"发布单已封单，事件 {qid} 不能退回原表，留在隔离表：{pg_detail}"
+                ),
+                "error_type": type(exc).__name__,
+            }
         return {
             "id": qid,
             "outcome": "return_blocked",

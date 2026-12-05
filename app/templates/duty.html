@@ -72,15 +72,40 @@
         </label>
         <div><button class="btn btn-primary" type="submit">补录发布单</button></div>
       </form>
-      <h3 class="table-title">已有发布单（{{ state.orders|length }}）</h3>
+      <h3 class="table-title">已有发布单（{{ state.orders|length }}）· 可在此封单</h3>
+      <div class="toolbar">
+        <label class="inline-label">同单上报尚未提交时
+          <select id="seal-mode">
+            <option value="wait">等它结束再封单（最多 3 秒）</option>
+            <option value="try">不等待，提示稍后重试</option>
+          </select>
+        </label>
+      </div>
       <div class="table-wrap">
         <table class="data">
-          <thead><tr><th>ID</th><th>单号</th><th>标题</th><th>关联事件</th><th>创建时间</th></tr></thead>
+          <thead><tr><th>ID</th><th>单号</th><th>标题</th><th>关联事件</th><th>收件状态</th><th>创建时间</th><th>封单</th></tr></thead>
           <tbody id="orders-tbody">
           {% for o in state.orders %}
-            <tr>
+            <tr {% if o.sealed %}class="row-sealed"{% endif %}>
               <td>{{ o.id }}</td><td><code>{{ o.order_code }}</code></td><td>{{ o.title }}</td>
-              <td>{{ o.event_count }}</td><td class="nowrap">{{ o.created_at|dt }}</td>
+              <td>{{ o.event_count }}</td>
+              <td>
+                {% if o.sealed %}
+                  <span class="tag tag-fault">已封单</span>
+                  <span class="small">{{ o.sealed_at|dt }} · {{ o.sealed_event_count }} 条</span>
+                {% else %}
+                  <span class="tag tag-ok">接收中</span>
+                {% endif %}
+              </td>
+              <td class="nowrap">{{ o.created_at|dt }}</td>
+              <td>
+                {% if o.sealed %}
+                  <a class="btn btn-link" href="{{ url_for('pages.duty', seal_view=o.id) }}#seal-card">查看清单</a>
+                {% else %}
+                  <button type="button" class="btn btn-link btn-seal-order"
+                          data-order-id="{{ o.id }}" data-order-code="{{ o.order_code }}">封单</button>
+                {% endif %}
+              </td>
             </tr>
           {% endfor %}
           </tbody>
@@ -113,7 +138,79 @@
     </section>
   </div>
 
-  <!-- 4. 孤儿事件勾选隔离 -->
+  <!-- 4. 封单与交班清单 -->
+  <section class="card" id="seal-card">
+    <div class="card-head">
+      <h2>④ 封单（停止收件）与交班事件清单</h2>
+      <span class="pill pill-warn">{{ state.seals|length }} 张已封单</span>
+    </div>
+    {% if seal_view and seal_view.error %}
+      <p class="alert alert-error">清单读取失败：{{ seal_view.error }}</p>
+    {% elif seal_view %}
+      {% set s = seal_view.seal %}
+      <div class="seal-banner">
+        <div>
+          <strong>发布单 {{ s.order_code }}</strong>（ID {{ s.release_order_id }}）已于
+          <span class="nowrap">{{ s.sealed_at|dt }}</span> 由 <strong>{{ s.sealed_by }}</strong> 封单。
+          封单时刻原表共 <strong>{{ s.event_count }}</strong> 条事件，清单如下。
+        </div>
+        <div class="seal-actions">
+          <a class="btn btn-secondary" href="{{ url_for('api.sealed_list', order_id=s.release_order_id) }}" target="_blank">JSON 清单</a>
+          <a class="btn btn-link" href="{{ url_for('pages.duty') }}#seal-card">收起</a>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data" id="seal-event-table">
+          <thead><tr><th>#</th><th>事件 ID</th><th>event_uuid</th><th>类型</th><th>来源</th><th>原上报时间</th><th>payload</th></tr></thead>
+          <tbody>
+          {% for e in seal_view.events %}
+            <tr>
+              <td>{{ e.snapshot_seq }}</td>
+              <td><strong>{{ e.event_id }}</strong></td>
+              <td class="mono small">{{ e.event_uuid }}</td>
+              <td>{{ e.event_type }}</td>
+              <td>{{ e.source }}</td>
+              <td class="nowrap">{{ e.original_created_at|dt }}</td>
+              <td class="detail-cell mono small">{{ e.payload|tojson }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="7" class="empty">该单封单时原表没有事件，清单为空。</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">这份清单来自封单瞬间的数据库快照（<code>release_order_seal_events</code>），
+        刷新页面或用原数据卷重启后读取的仍是同一份；封单后原表再增删事件也不会改变它。</p>
+    {% else %}
+      <p class="hint">在 ② 的发布单列表点“封单”，即可停止该单收件，并列出封单时刻已提交到原表的全部事件 ID。
+        封单后按 ID 或单号上报该单都会被数据库拒收；隔离事件也无法再退回到该单（仍留在隔离表）。</p>
+    {% endif %}
+
+    <h3 class="table-title">已封单发布单（交班清单入口）</h3>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>发布单 ID</th><th>单号</th><th>封单时间</th><th>操作人</th><th>封单时事件数</th><th>清单条数</th><th>当前原表事件数</th><th>操作</th></tr></thead>
+        <tbody id="seals-tbody">
+        {% for s in state.seals %}
+          <tr>
+            <td>{{ s.release_order_id }}</td>
+            <td><code>{{ s.order_code }}</code></td>
+            <td class="nowrap">{{ s.sealed_at|dt }}</td>
+            <td>{{ s.sealed_by }}</td>
+            <td>{{ s.event_count }}</td>
+            <td>{{ s.snapshot_count }}</td>
+            <td>{{ s.current_event_count }}</td>
+            <td><a class="btn btn-link" href="{{ url_for('pages.duty', seal_view=s.release_order_id) }}#seal-card">查看清单</a></td>
+          </tr>
+        {% else %}
+          <tr><td colspan="8" class="empty">还没有发布单被封单。</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. 孤儿事件勾选隔离 -->
   <section class="card" id="orphan-card">
     <div class="card-head">
       <h2>④ 原表中的旧孤儿事件（勾选后隔离）</h2>
@@ -157,7 +254,7 @@
     <!-- 5. 隔离表 -->
     <section class="card">
       <div class="card-head">
-        <h2>⑤ 隔离表实际事件</h2>
+        <h2>⑥ 隔离表实际事件</h2>
         <span class="pill pill-warn">{{ state.quarantine_events|length }} 条</span>
       </div>
       <div class="table-wrap">
@@ -183,7 +280,7 @@
 
     <!-- 6. 原表最近事件 -->
     <section class="card">
-      <div class="card-head"><h2>⑥ 原表最近事件（仍在接收上报）</h2></div>
+      <div class="card-head"><h2>⑦ 原表最近事件（仍在接收上报）</h2></div>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>ID</th><th>发布单</th><th>单号</th><th>类型</th><th>来源</th><th>时间</th><th>状态</th></tr></thead>
@@ -207,7 +304,7 @@
 
   <!-- 7. 批次与日志 -->
   <section class="card">
-    <div class="card-head"><h2>⑦ 隔离批次与操作记录（实际落库结果）</h2></div>
+    <div class="card-head"><h2>⑧ 隔离批次与操作记录（实际落库结果）</h2></div>
     <h3 class="table-title">批次（本批已隔离事件可保留，也可整批退回原表）</h3>
     <div class="table-wrap">
       <table class="data">

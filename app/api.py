@@ -3,7 +3,7 @@
 from flask import Blueprint, jsonify, request
 
 from .db import get_conn
-from . import services
+from . import seals, services
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 
@@ -36,6 +36,29 @@ def fk_validate():
 def create_order():
     order = services.create_release_order(get_conn(), _body())
     return jsonify({"ok": True, "order": order}), 201
+
+
+@api_bp.post("/seal")
+def seal_order():
+    """封单：按 ID 或单号；可选 ?mode=wait|try。"""
+    body = _body()
+    body.setdefault("mode", request.args.get("mode", "wait"))
+    result = seals.seal_release_order(
+        get_conn(), body,
+        operator=str(body.get("operator") or "duty-page"),
+    )
+    return jsonify({"ok": True, **result}), 201
+
+
+@api_bp.get("/seals")
+def list_seals():
+    return jsonify({"ok": True, "seals": seals.get_seals(get_conn())})
+
+
+@api_bp.get("/seals/<order_id>")
+def sealed_list(order_id: str):
+    """交班清单：封单快照（只读，不随原表后续变化）。"""
+    return jsonify({"ok": True, **seals.get_sealed_list(get_conn(), order_id)})
 
 
 @api_bp.post("/events/report")

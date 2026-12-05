@@ -49,7 +49,9 @@ def close_conn(_exc=None):
             if not conn.closed and conn.status != psycopg2.extensions.STATUS_READY:
                 conn.rollback()
         finally:
-            current_app.extensions["pg_pool"].putconn(conn)
+            # 本池 minconn=0 + ThreadedConnectionPool：默认 putconn 会直接 close，
+            # 请求之间无法复用连接（旧代码的隐性 bug）。显式 close=False 才会放回池中。
+            current_app.extensions["pg_pool"].putconn(conn, close=False)
 
 
 def dict_cursor(conn):

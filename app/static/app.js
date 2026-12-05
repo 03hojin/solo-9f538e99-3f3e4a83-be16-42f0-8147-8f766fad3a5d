@@ -40,6 +40,7 @@
     absent: ["隔离表无此事件", "muted"],
     write_failed: ["写入失败·留在原表", "err"],
     return_blocked: ["退回被拒·留在隔离表", "err"],
+    return_blocked_sealed: ["发布单已封单·事件留在隔离表", "err"],
   };
 
   function outcomeTable(results) {
@@ -60,8 +61,12 @@
     else if (!locked && btn.dataset.originalText) btn.textContent = btn.dataset.originalText;
   }
 
-  function scheduleReload(ms) {
-    setTimeout(function () { window.location.reload(); }, ms || 1800);
+  function scheduleReload(arg, ms) {
+    var delay = ms || 1800;
+    setTimeout(function () {
+      if (typeof arg === "string") window.location.assign(arg);
+      else window.location.reload();
+    }, typeof arg === "number" ? arg : delay);
   }
 
   // ---- 全选 -------------------------------------------------------------
@@ -180,6 +185,45 @@
       }
     });
   }
+
+  // ---- 封单：停止收件 + 交班清单 -----------------------------------------
+  async function sealOrder(orderId, orderCode, mode) {
+    const { status, data } = await api("/api/seal?mode=" + encodeURIComponent(mode || "wait"),
+      { release_order_id: orderId, operator: "duty-page" });
+    if (status === 201 && data && data.ok) {
+      showResult("ok",
+        "发布单 " + data.seal.order_code + " 已封单：交班清单 " + (data.event_ids || []).length + " 条事件",
+        "<p class='hint'>封单后该单停止收件：按 ID 或单号上报都会被数据库拒收，普通 SQL 插入同样被拒；" +
+        "隔离事件也无法再退回到该单。页面即将刷新并展示这份清单。</p>" +
+        "<p>事件 ID：" + escapeHtml((data.event_ids || []).join(", ") || "（封单时没有事件）") + "</p>");
+      scheduleReload("/duty?seal_view=" + encodeURIComponent(orderId) + "#seal-card", 1800);
+      return true;
+    }
+    const message = data && data.message ? data.message : "";
+    if (status === 409 && data && data.error === "report_in_progress") {
+      showJson("warn", "封单未执行：" + message, data);
+    } else if (status === 503 || (status === 409 && data && data.error === "seal_lock_timeout")) {
+      showJson("warn", "封单超时未执行：" + message + "（可稍后重试）", data);
+    } else if (status === 409 && data && data.error === "order_already_sealed") {
+      showJson("warn", "该发布单已封单：" + message, data);
+    } else {
+      showJson("err", "封单失败（HTTP " + status + "）：" + message, data);
+    }
+    return false;
+  }
+
+  const sealModeSelect = document.getElementById("seal-mode");
+  document.addEventListener("click", async function (ev) {
+    const sealBtn = ev.target.closest(".btn-seal-order");
+    if (!sealBtn) return;
+    const orderId = sealBtn.dataset.orderId;
+    const orderCode = sealBtn.dataset.orderCode;
+    const mode = (sealModeSelect && sealModeSelect.value) || "wait";
+    if (!window.confirm("确认对发布单 " + orderCode + "（ID " + orderId + "）封单？\n" +
+      "封单后该单停止收件，并生成此刻已入原表事件的交班清单。")) return;
+    lockButton(sealBtn, true, "封单中…");
+    await sealOrder(orderId, orderCode, mode);
+  });
 
   // ---- 退回（事件 / 整批），事件委托 -------------------------------------
   document.addEventListener("click", async function (ev) {
